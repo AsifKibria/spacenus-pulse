@@ -1,0 +1,102 @@
+#!/bin/bash
+#
+# GPU Server User Deletion Script
+# Removes user and all associated resources
+#
+# Usage: sudo delete-user <username> [--force]
+#
+
+set -e
+
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+NC='\033[0m'
+
+USERNAME=""
+FORCE=false
+export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+DATA_BASE="/data"
+
+# Parse arguments
+if [ $# -eq 0 ]; then
+    echo -e "${RED}Error: Username is required${NC}"
+    echo "Usage: sudo delete-user <username> [--force]"
+    exit 1
+fi
+
+USERNAME=$1
+if [ "$2" == "--force" ]; then
+    FORCE=true
+fi
+
+# Check if running as root
+if [ "$EUID" -ne 0 ]; then
+    echo -e "${RED}Error: This script must be run as root${NC}"
+    exit 1
+fi
+
+# Check if user exists
+if ! id "$USERNAME" &>/dev/null; then
+    echo -e "${RED}Error: User $USERNAME does not exist${NC}"
+    exit 1
+fi
+
+# Confirmation
+if [ "$FORCE" = false ]; then
+    echo -e "${YELLOW}⚠️  WARNING: This will permanently delete:${NC}"
+    echo "  - Linux user account: $USERNAME"
+    echo "  - Kubernetes namespace: $USERNAME"
+    echo "  - All data in: $DATA_BASE/$USERNAME"
+    echo ""
+    read -p "Type 'DELETE' to confirm: " confirmation
+    if [ "$confirmation" != "DELETE" ]; then
+        echo "Cancelled."
+        exit 0
+    fi
+fi
+
+echo -e "${BLUE}Deleting user: $USERNAME${NC}"
+echo ""
+
+# Step 1: Delete Kubernetes resources
+echo -e "${BLUE}[1/5] Deleting Kubernetes namespace...${NC}"
+kubectl delete namespace "$USERNAME" --timeout=60s 2>/dev/null || echo "  Namespace already deleted"
+echo -e "${GREEN}✅ Namespace deleted${NC}"
+echo ""
+
+# Step 2: Delete PersistentVolume
+echo -e "${BLUE}[2/5] Deleting PersistentVolume...${NC}"
+kubectl delete pv "${USERNAME}-pv" 2>/dev/null || echo "  PV already deleted"
+echo -e "${GREEN}✅ PV deleted${NC}"
+echo ""
+
+# Step 3: Delete storage
+echo -e "${BLUE}[3/5] Deleting storage data...${NC}"
+if [ -d "$DATA_BASE/$USERNAME" ]; then
+    rm -rf "$DATA_BASE/$USERNAME"
+    echo -e "${GREEN}✅ Storage deleted${NC}"
+else
+    echo "  Storage already deleted"
+fi
+echo ""
+
+# Step 4: Delete Linux user
+echo -e "${BLUE}[4/5] Deleting Linux user...${NC}"
+userdel -r "$USERNAME" 2>/dev/null || userdel "$USERNAME" 2>/dev/null || echo "  User already deleted"
+echo -e "${GREEN}✅ User deleted${NC}"
+echo ""
+
+# Step 5: Delete credentials file
+echo -e "${BLUE}[5/5] Deleting credentials file...${NC}"
+rm -f "/root/users/${USERNAME}-credentials.txt"
+echo -e "${GREEN}✅ Credentials file deleted${NC}"
+echo ""
+
+echo -e "${GREEN}╔════════════════════════════════════════════════════════════╗${NC}"
+echo -e "${GREEN}║              ✅ USER DELETED SUCCESSFULLY                   ║${NC}"
+echo -e "${GREEN}╚════════════════════════════════════════════════════════════╝${NC}"
+echo ""
+echo "User $USERNAME and all associated resources have been removed."
+echo ""

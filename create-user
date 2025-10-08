@@ -1,0 +1,457 @@
+#!/bin/bash
+#
+# GPU Server User Creation Script
+# Creates isolated user environment with configurable resources
+#
+# Usage: sudo create-user <username> [options]
+#
+
+set -e
+
+# Colors for output
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+NC='\033[0m' # No Color
+
+# Default values
+USERNAME=""
+CPU_CORES="8"
+MEMORY_GB="16"
+GPU_COUNT="1"
+STORAGE_TB="1"
+INITIAL_PASSWORD="changeme123"
+
+# Kubernetes config
+export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+DATA_BASE="/data"
+
+# Help message
+show_help() {
+    cat << EOF
+GPU Server User Creation Script
+
+Usage: sudo create-user <username> [options]
+
+Arguments:
+    username            Username for the new account (required)
+
+Options:
+    -c, --cpu          CPU cores limit (default: 8)
+    -m, --memory       Memory in GB (default: 16)
+    -g, --gpu          GPU count limit (default: 1)
+    -s, --storage      Storage in TB (default: 1)
+    -p, --password     Initial password (default: changeme123)
+    -h, --help         Show this help message
+
+Examples:
+    # Create user with default resources (8 CPU, 16GB RAM, 1 GPU, 1TB storage)
+    sudo create-user john
+
+    # Create user with custom resources
+    sudo create-user jane --cpu 16 --memory 32 --gpu 2 --storage 2
+
+    # Create user with specific password
+    sudo create-user bob --password "SecurePass123"
+
+Resource Limits:
+    - CPU: 1-32 cores
+    - Memory: 1-128 GB
+    - GPU: 0-2 (RTX 4090 x2 available)
+    - Storage: 1-7 TB
+
+EOF
+    exit 0
+}
+
+# Parse arguments
+if [ $# -eq 0 ]; then
+    show_help
+fi
+
+USERNAME=$1
+shift
+
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        -c|--cpu)
+            CPU_CORES="$2"
+            shift 2
+            ;;
+        -m|--memory)
+            MEMORY_GB="$2"
+            shift 2
+            ;;
+        -g|--gpu)
+            GPU_COUNT="$2"
+            shift 2
+            ;;
+        -s|--storage)
+            STORAGE_TB="$2"
+            shift 2
+            ;;
+        -p|--password)
+            INITIAL_PASSWORD="$2"
+            shift 2
+            ;;
+        -h|--help)
+            show_help
+            ;;
+        *)
+            echo -e "${RED}Error: Unknown option $1${NC}"
+            show_help
+            ;;
+    esac
+done
+
+# Validation
+if [ -z "$USERNAME" ]; then
+    echo -e "${RED}Error: Username is required${NC}"
+    show_help
+fi
+
+if id "$USERNAME" &>/dev/null; then
+    echo -e "${RED}Error: User $USERNAME already exists${NC}"
+    exit 1
+fi
+
+if ! [[ "$CPU_CORES" =~ ^[0-9]+$ ]] || [ "$CPU_CORES" -lt 1 ] || [ "$CPU_CORES" -gt 32 ]; then
+    echo -e "${RED}Error: CPU cores must be between 1-32${NC}"
+    exit 1
+fi
+
+if ! [[ "$MEMORY_GB" =~ ^[0-9]+$ ]] || [ "$MEMORY_GB" -lt 1 ] || [ "$MEMORY_GB" -gt 128 ]; then
+    echo -e "${RED}Error: Memory must be between 1-128 GB${NC}"
+    exit 1
+fi
+
+if ! [[ "$GPU_COUNT" =~ ^[0-9]+$ ]] || [ "$GPU_COUNT" -lt 0 ] || [ "$GPU_COUNT" -gt 2 ]; then
+    echo -e "${RED}Error: GPU count must be between 0-2${NC}"
+    exit 1
+fi
+
+if ! [[ "$STORAGE_TB" =~ ^[0-9]+$ ]] || [ "$STORAGE_TB" -lt 1 ] || [ "$STORAGE_TB" -gt 7 ]; then
+    echo -e "${RED}Error: Storage must be between 1-7 TB${NC}"
+    exit 1
+fi
+
+# Check if running as root
+if [ "$EUID" -ne 0 ]; then
+    echo -e "${RED}Error: This script must be run as root${NC}"
+    exit 1
+fi
+
+# Check if /data is mounted
+if ! mountpoint -q "$DATA_BASE"; then
+    echo -e "${RED}Error: $DATA_BASE is not mounted${NC}"
+    echo -e "${YELLOW}Run: sudo mount --bind /media/spacenus/Volume/kubernetes-data $DATA_BASE${NC}"
+    exit 1
+fi
+
+# Start creation
+echo -e "${BLUE}╔════════════════════════════════════════════════════════════╗${NC}"
+echo -e "${BLUE}║         GPU Server User Creation                           ║${NC}"
+echo -e "${BLUE}╚════════════════════════════════════════════════════════════╝${NC}"
+echo ""
+echo -e "${GREEN}Creating user: ${YELLOW}$USERNAME${NC}"
+echo -e "${GREEN}Resources:${NC}"
+echo -e "  CPU:     ${YELLOW}${CPU_CORES} cores${NC}"
+echo -e "  Memory:  ${YELLOW}${MEMORY_GB}GB${NC}"
+echo -e "  GPU:     ${YELLOW}${GPU_COUNT}x RTX 4090${NC}"
+echo -e "  Storage: ${YELLOW}${STORAGE_TB}TB${NC}"
+echo ""
+
+# Step 1: Create Linux User
+echo -e "${BLUE}[1/7] Creating Linux user account...${NC}"
+useradd -m -s /bin/bash "$USERNAME"
+echo "$USERNAME:$INITIAL_PASSWORD" | chpasswd
+# NOTE: User is NOT added to sudo group for security
+# NOTE: Docker group access is optional and allows bypassing K8s limits
+# usermod -aG docker "$USERNAME" 2>/dev/null || true
+echo -e "${GREEN}✅ User account created (no sudo access)${NC}"
+echo ""
+
+# Step 2: Create Storage
+echo -e "${BLUE}[2/7] Allocating storage (${STORAGE_TB}TB)...${NC}"
+mkdir -p "$DATA_BASE/$USERNAME"/{workspace,models,datasets,outputs,shared}
+chown -R "$USERNAME:$USERNAME" "$DATA_BASE/$USERNAME"
+chmod 755 "$DATA_BASE/$USERNAME"
+echo -e "${GREEN}✅ Storage allocated at: $DATA_BASE/$USERNAME${NC}"
+echo ""
+
+# Step 3: Setup SSH
+echo -e "${BLUE}[3/7] Configuring SSH access...${NC}"
+mkdir -p /home/$USERNAME/.ssh
+chmod 700 /home/$USERNAME/.ssh
+touch /home/$USERNAME/.ssh/authorized_keys
+chmod 600 /home/$USERNAME/.ssh/authorized_keys
+chown -R "$USERNAME:$USERNAME" /home/$USERNAME/.ssh
+echo -e "${GREEN}✅ SSH configured${NC}"
+echo ""
+
+# Step 4: Create Kubernetes Namespace
+echo -e "${BLUE}[4/7] Creating Kubernetes namespace...${NC}"
+kubectl create namespace "$USERNAME" 2>/dev/null || echo "  Namespace exists"
+echo -e "${GREEN}✅ Namespace created${NC}"
+echo ""
+
+# Step 5: Create PersistentVolume and PVC
+echo -e "${BLUE}[5/7] Setting up persistent storage in Kubernetes...${NC}"
+
+cat <<EOF | kubectl apply -f -
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: ${USERNAME}-pv
+spec:
+  capacity:
+    storage: ${STORAGE_TB}Ti
+  accessModes:
+    - ReadWriteMany
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: local-storage
+  hostPath:
+    path: ${DATA_BASE}/${USERNAME}
+    type: DirectoryOrCreate
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ${USERNAME}-storage
+  namespace: ${USERNAME}
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: local-storage
+  resources:
+    requests:
+      storage: ${STORAGE_TB}Ti
+  volumeName: ${USERNAME}-pv
+EOF
+
+echo -e "${GREEN}✅ Persistent storage configured${NC}"
+echo ""
+
+# Step 6: Create Resource Quotas
+echo -e "${BLUE}[6/7] Configuring resource quotas...${NC}"
+
+cat <<EOF | kubectl apply -f -
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: ${USERNAME}-quota
+  namespace: ${USERNAME}
+spec:
+  hard:
+    requests.cpu: "${CPU_CORES}"
+    requests.memory: ${MEMORY_GB}Gi
+    requests.nvidia.com/gpu: "${GPU_COUNT}"
+    limits.cpu: "${CPU_CORES}"
+    limits.memory: ${MEMORY_GB}Gi
+    limits.nvidia.com/gpu: "${GPU_COUNT}"
+    persistentvolumeclaims: "10"
+    pods: "50"
+    services: "20"
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: ${USERNAME}-limits
+  namespace: ${USERNAME}
+spec:
+  limits:
+  - max:
+      cpu: "${CPU_CORES}"
+      memory: ${MEMORY_GB}Gi
+      nvidia.com/gpu: "${GPU_COUNT}"
+    min:
+      cpu: "100m"
+      memory: "128Mi"
+    type: Container
+EOF
+
+echo -e "${GREEN}✅ Resource quotas configured${NC}"
+echo ""
+
+# Step 7: Create Service Account and RBAC
+echo -e "${BLUE}[7/7] Setting up permissions...${NC}"
+
+kubectl create serviceaccount "$USERNAME" -n "$USERNAME" 2>/dev/null || echo "  Service account exists"
+
+kubectl create rolebinding ${USERNAME}-admin \
+  --clusterrole=admin \
+  --serviceaccount=${USERNAME}:${USERNAME} \
+  --namespace="$USERNAME" 2>/dev/null || echo "  Role binding exists"
+
+# Create ClusterRoleBinding for namespace visibility (Dashboard dropdown)
+# First ensure namespace-viewer ClusterRole exists
+kubectl get clusterrole namespace-viewer &>/dev/null || \
+cat <<CLUSTERROLE | kubectl apply -f -
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: namespace-viewer
+rules:
+- apiGroups: [""]
+  resources: ["namespaces"]
+  verbs: ["get", "list", "watch"]
+CLUSTERROLE
+
+kubectl create clusterrolebinding ${USERNAME}-namespace-viewer \
+  --clusterrole=namespace-viewer \
+  --serviceaccount=${USERNAME}:${USERNAME} 2>/dev/null || echo "  Namespace viewer binding exists"
+
+# Create ServiceAccount Secret (required for Kubernetes 1.24+)
+cat <<EOF | kubectl apply -f -
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ${USERNAME}-token
+  namespace: ${USERNAME}
+  annotations:
+    kubernetes.io/service-account.name: ${USERNAME}
+type: kubernetes.io/service-account-token
+EOF
+
+# Wait for token to be populated
+sleep 2
+
+# Get token from secret
+KUBE_TOKEN=$(kubectl get secret "${USERNAME}-token" -n "$USERNAME" -o jsonpath='{.data.token}' 2>/dev/null | base64 -d)
+
+if [ -z "$KUBE_TOKEN" ]; then
+    echo -e "${YELLOW}⚠️  Token not ready, generating temporary token...${NC}"
+    KUBE_TOKEN=$(kubectl create token "$USERNAME" -n "$USERNAME" --duration=8760h)
+fi
+
+echo -e "${GREEN}✅ Permissions configured${NC}"
+echo ""
+
+# Summary
+echo -e "${GREEN}╔════════════════════════════════════════════════════════════╗${NC}"
+echo -e "${GREEN}║                    ✅ USER CREATED                          ║${NC}"
+echo -e "${GREEN}╚════════════════════════════════════════════════════════════╝${NC}"
+echo ""
+echo -e "${YELLOW}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+echo -e "${YELLOW}📧 SEND THIS TO: $USERNAME${NC}"
+echo -e "${YELLOW}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+echo ""
+echo -e "${BLUE}🔐 SSH ACCESS${NC}"
+echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+echo "From local network:"
+echo "  ssh ${USERNAME}@10.100.200.50"
+echo ""
+echo "Via Cloudflare Tunnel:"
+echo "  ssh -o ProxyCommand='cloudflared access ssh --hostname %h' ${USERNAME}@ssh.ana.farm"
+echo ""
+echo "Password: $INITIAL_PASSWORD"
+echo -e "${RED}⚠️  CHANGE PASSWORD ON FIRST LOGIN: passwd${NC}"
+echo ""
+echo -e "${BLUE}🌐 KUBERNETES DASHBOARD${NC}"
+echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+echo "URL: https://dashboard.ana.farm"
+echo ""
+echo "Token (valid for 1 year):"
+echo "$KUBE_TOKEN"
+echo ""
+echo -e "${BLUE}💾 STORAGE${NC}"
+echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+echo "Via SSH: $DATA_BASE/$USERNAME"
+echo "  workspace/  - Your working directory"
+echo "  models/     - Machine learning models"
+echo "  datasets/   - Training data"
+echo "  outputs/    - Results and logs"
+echo "  shared/     - Shared files"
+echo ""
+echo "In Kubernetes pods: /data (same storage)"
+echo ""
+echo -e "${BLUE}🎮 RESOURCES${NC}"
+echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+echo "CPU:     ${CPU_CORES} cores"
+echo "Memory:  ${MEMORY_GB}GB"
+echo "GPU:     ${GPU_COUNT}x RTX 4090 (24GB VRAM each)"
+echo "Storage: ${STORAGE_TB}TB"
+echo ""
+echo -e "${BLUE}📝 EXAMPLE: Deploy GPU Pod${NC}"
+echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+cat << PODEOF
+kubectl apply -f - <<EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: my-workspace
+  namespace: ${USERNAME}
+spec:
+  containers:
+  - name: workspace
+    image: nvidia/cuda:12.2.2-devel-ubuntu22.04
+    command: ["sleep", "infinity"]
+    resources:
+      limits:
+        nvidia.com/gpu: ${GPU_COUNT}
+        memory: ${MEMORY_GB}Gi
+        cpu: "${CPU_CORES}"
+      requests:
+        nvidia.com/gpu: ${GPU_COUNT}
+        memory: $((MEMORY_GB/2))Gi
+        cpu: "$((CPU_CORES/2))"
+    volumeMounts:
+    - name: storage
+      mountPath: /data
+  volumes:
+  - name: storage
+    persistentVolumeClaim:
+      claimName: ${USERNAME}-storage
+EOF
+PODEOF
+
+echo ""
+echo -e "${YELLOW}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+echo ""
+echo -e "${BLUE}📋 ADMIN NOTES:${NC}"
+echo ""
+echo "User created successfully: $USERNAME"
+echo "Namespace: $USERNAME"
+echo "Storage path: $DATA_BASE/$USERNAME"
+echo ""
+echo "To add SSH public key:"
+echo "  echo 'ssh-rsa AAAA...' >> /home/${USERNAME}/.ssh/authorized_keys"
+echo ""
+echo "To change password:"
+echo "  sudo passwd $USERNAME"
+echo ""
+echo "To delete user:"
+echo "  sudo delete-user $USERNAME"
+echo ""
+echo "To view user resources:"
+echo "  kubectl describe resourcequota ${USERNAME}-quota -n ${USERNAME}"
+echo ""
+
+# Save credentials to file
+CREDS_FILE="/root/users/${USERNAME}-credentials.txt"
+mkdir -p /root/users
+cat > "$CREDS_FILE" <<CREDSEOF
+User: $USERNAME
+Created: $(date)
+
+SSH Access:
+  Local: ssh ${USERNAME}@10.100.200.50
+  Remote: ssh -o ProxyCommand='cloudflared access ssh --hostname %h' ${USERNAME}@ssh.ana.farm
+  Password: $INITIAL_PASSWORD
+
+Dashboard:
+  URL: https://dashboard.ana.farm
+  Token: $KUBE_TOKEN
+
+Resources:
+  CPU: ${CPU_CORES} cores
+  Memory: ${MEMORY_GB}GB
+  GPU: ${GPU_COUNT}x RTX 4090
+  Storage: ${STORAGE_TB}TB at $DATA_BASE/$USERNAME
+
+Namespace: $USERNAME
+CREDSEOF
+
+echo -e "${GREEN}✅ Credentials saved to: $CREDS_FILE${NC}"
+echo ""

@@ -1,0 +1,226 @@
+#!/bin/bash
+#
+# GPU Server User List Script
+# Shows all users with their resource allocation and current usage
+#
+# Usage: sudo list-users [--detailed]
+#
+
+set -e
+
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+CYAN='\033[0;36m'
+RED='\033[0;31m'
+NC='\033[0m'
+
+export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+DATA_BASE="/data"
+DETAILED=false
+
+# Parse arguments
+if [ "$1" == "--detailed" ]; then
+    DETAILED=true
+fi
+
+# Check if running as root
+if [ "$EUID" -ne 0 ]; then
+    echo -e "${RED}Error: This script must be run as root${NC}"
+    exit 1
+fi
+
+echo -e "${BLUE}╔════════════════════════════════════════════════════════════════════════════╗${NC}"
+echo -e "${BLUE}║                        GPU SERVER USER LIST                                ║${NC}"
+echo -e "${BLUE}╚════════════════════════════════════════════════════════════════════════════╝${NC}"
+echo ""
+
+# Get server resources
+echo -e "${CYAN}📊 SERVER RESOURCES${NC}"
+echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+
+# CPU info
+TOTAL_CPU=$(nproc)
+CPU_USAGE=$(top -bn1 | grep "Cpu(s)" | awk '{print $2}' | cut -d'%' -f1)
+
+# Memory info
+TOTAL_MEM=$(free -g | awk '/^Mem:/{print $2}')
+USED_MEM=$(free -g | awk '/^Mem:/{print $3}')
+
+# GPU info
+GPU_COUNT=$(nvidia-smi --query-gpu=count --format=csv,noheader | head -1)
+GPU_NAMES=$(nvidia-smi --query-gpu=name --format=csv,noheader | head -1)
+
+# Storage info
+STORAGE_INFO=$(df -h /data | tail -1)
+STORAGE_TOTAL=$(echo $STORAGE_INFO | awk '{print $2}')
+STORAGE_USED=$(echo $STORAGE_INFO | awk '{print $3}')
+STORAGE_AVAIL=$(echo $STORAGE_INFO | awk '{print $4}')
+STORAGE_PERCENT=$(echo $STORAGE_INFO | awk '{print $5}')
+
+echo -e "CPU:     ${GREEN}${TOTAL_CPU} cores${NC} (${CPU_USAGE}% used)"
+echo -e "Memory:  ${GREEN}${TOTAL_MEM}GB${NC} (${USED_MEM}GB used)"
+echo -e "GPU:     ${GREEN}${GPU_COUNT}x ${GPU_NAMES}${NC}"
+echo -e "Storage: ${GREEN}${STORAGE_TOTAL}${NC} (${STORAGE_USED} used, ${STORAGE_AVAIL} available, ${STORAGE_PERCENT})"
+echo ""
+
+# Get list of users from /data directory
+USERS=($(ls -1 /data 2>/dev/null | grep -v "lost+found" || echo ""))
+
+if [ ${#USERS[@]} -eq 0 ] || [ -z "${USERS[0]}" ]; then
+    echo -e "${YELLOW}No users found${NC}"
+    echo ""
+    echo "Create a user with: sudo create-user <username>"
+    exit 0
+fi
+
+echo -e "${CYAN}👥 USERS (${#USERS[@]} total)${NC}"
+echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+echo ""
+
+for USERNAME in "${USERS[@]}"; do
+    # Check if user exists in Linux
+    if ! id "$USERNAME" &>/dev/null; then
+        continue
+    fi
+
+    # Check if namespace exists
+    if ! kubectl get namespace "$USERNAME" &>/dev/null; then
+        continue
+    fi
+
+    echo -e "${GREEN}┌─ ${USERNAME}${NC}"
+    echo "│"
+
+    # Get resource quota
+    QUOTA_OUTPUT=$(kubectl describe resourcequota ${USERNAME}-quota -n ${USERNAME} 2>/dev/null || echo "")
+
+    if [ -n "$QUOTA_OUTPUT" ]; then
+        # Parse CPU allocation and usage
+        CPU_LIMIT=$(echo "$QUOTA_OUTPUT" | grep "limits.cpu" | awk '{print $2}')
+        CPU_USED=$(echo "$QUOTA_OUTPUT" | grep "limits.cpu" | awk '{print $3}')
+
+        # Parse Memory allocation and usage
+        MEM_LIMIT=$(echo "$QUOTA_OUTPUT" | grep "limits.memory" | awk '{print $2}')
+        MEM_USED=$(echo "$QUOTA_OUTPUT" | grep "limits.memory" | awk '{print $3}')
+
+        # Parse GPU allocation and usage
+        GPU_LIMIT=$(echo "$QUOTA_OUTPUT" | grep "limits.nvidia.com/gpu" | awk '{print $2}')
+        GPU_USED=$(echo "$QUOTA_OUTPUT" | grep "limits.nvidia.com/gpu" | awk '{print $3}')
+
+        echo -e "│  ${BLUE}Resources:${NC}"
+        echo -e "│    CPU:    ${YELLOW}${CPU_USED:-0}${NC} / ${GREEN}${CPU_LIMIT}${NC} cores"
+        echo -e "│    Memory: ${YELLOW}${MEM_USED:-0}${NC} / ${GREEN}${MEM_LIMIT}${NC}"
+        echo -e "│    GPU:    ${YELLOW}${GPU_USED:-0}${NC} / ${GREEN}${GPU_LIMIT}${NC}"
+    else
+        echo -e "│  ${RED}No resource quota found${NC}"
+    fi
+
+    # Get storage usage
+    if [ -d "$DATA_BASE/$USERNAME" ]; then
+        STORAGE_SIZE=$(du -sh "$DATA_BASE/$USERNAME" 2>/dev/null | cut -f1)
+        echo -e "│  ${BLUE}Storage:${NC}  ${YELLOW}${STORAGE_SIZE}${NC} used"
+    fi
+
+    # Get running pods
+    POD_COUNT=$(kubectl get pods -n $USERNAME --no-headers 2>/dev/null | wc -l)
+    RUNNING_PODS=$(kubectl get pods -n $USERNAME --field-selector=status.phase=Running --no-headers 2>/dev/null | wc -l)
+
+    if [ $POD_COUNT -gt 0 ]; then
+        echo -e "│  ${BLUE}Pods:${NC}     ${GREEN}${RUNNING_PODS}${NC} running / ${POD_COUNT} total"
+
+        if [ "$DETAILED" = true ]; then
+            echo "│"
+            kubectl get pods -n $USERNAME --no-headers 2>/dev/null | while read -r line; do
+                POD_NAME=$(echo $line | awk '{print $1}')
+                POD_STATUS=$(echo $line | awk '{print $3}')
+
+                if [ "$POD_STATUS" == "Running" ]; then
+                    STATUS_COLOR=$GREEN
+                elif [ "$POD_STATUS" == "Pending" ]; then
+                    STATUS_COLOR=$YELLOW
+                else
+                    STATUS_COLOR=$RED
+                fi
+
+                echo -e "│    • ${POD_NAME} (${STATUS_COLOR}${POD_STATUS}${NC})"
+
+                # Get GPU allocation for this pod
+                GPU_REQ=$(kubectl get pod $POD_NAME -n $USERNAME -o jsonpath='{.spec.containers[0].resources.requests.nvidia\.com/gpu}' 2>/dev/null || echo "0")
+                if [ "$GPU_REQ" != "0" ] && [ -n "$GPU_REQ" ]; then
+                    echo -e "│      GPU: ${YELLOW}${GPU_REQ}${NC}"
+                fi
+            done
+        fi
+    else
+        echo -e "│  ${BLUE}Pods:${NC}     ${YELLOW}No pods running${NC}"
+    fi
+
+    # SSH access status
+    if [ -f "/home/$USERNAME/.ssh/authorized_keys" ] && [ -s "/home/$USERNAME/.ssh/authorized_keys" ]; then
+        KEY_COUNT=$(wc -l < "/home/$USERNAME/.ssh/authorized_keys")
+        echo -e "│  ${BLUE}SSH:${NC}      ${GREEN}${KEY_COUNT} authorized key(s)${NC}"
+    else
+        echo -e "│  ${BLUE}SSH:${NC}      ${YELLOW}Password only${NC}"
+    fi
+
+    # Last login
+    LAST_LOGIN=$(last -1 -F $USERNAME 2>/dev/null | head -1 | awk '{print $4, $5, $6, $7}' || echo "Never")
+    if [ "$LAST_LOGIN" != "Never" ] && [ -n "$LAST_LOGIN" ]; then
+        echo -e "│  ${BLUE}Last:${NC}     ${LAST_LOGIN}"
+    fi
+
+    echo "│"
+
+    # Detailed mode: show additional info
+    if [ "$DETAILED" = true ]; then
+        # Get credentials file
+        if [ -f "/root/users/${USERNAME}-credentials.txt" ]; then
+            CREATED=$(grep "Created:" /root/users/${USERNAME}-credentials.txt | cut -d: -f2- | xargs)
+            echo -e "│  ${BLUE}Created:${NC}  ${CREATED}"
+        fi
+
+        # Storage breakdown
+        if [ -d "$DATA_BASE/$USERNAME" ]; then
+            echo -e "│  ${BLUE}Storage breakdown:${NC}"
+            for dir in workspace models datasets outputs shared; do
+                if [ -d "$DATA_BASE/$USERNAME/$dir" ]; then
+                    DIR_SIZE=$(du -sh "$DATA_BASE/$USERNAME/$dir" 2>/dev/null | cut -f1)
+                    FILE_COUNT=$(find "$DATA_BASE/$USERNAME/$dir" -type f 2>/dev/null | wc -l)
+                    echo -e "│    ${dir}/  ${DIR_SIZE} (${FILE_COUNT} files)"
+                fi
+            done
+        fi
+        echo "│"
+    fi
+
+    echo -e "${GREEN}└─${NC}"
+    echo ""
+done
+
+echo ""
+echo -e "${CYAN}📋 QUICK COMMANDS${NC}"
+echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+echo "View detailed info:        sudo list-users --detailed"
+echo "Create new user:           sudo create-user <username>"
+echo "View user quota:           kubectl describe resourcequota <user>-quota -n <user>"
+echo "View user pods:            kubectl get pods -n <user>"
+echo "Delete user:               sudo delete-user <username>"
+echo ""
+
+# Show GPU usage
+echo -e "${CYAN}🎮 GPU STATUS${NC}"
+echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu --format=csv,noheader | while read -r line; do
+    INDEX=$(echo $line | cut -d',' -f1 | xargs)
+    NAME=$(echo $line | cut -d',' -f2 | xargs)
+    UTIL=$(echo $line | cut -d',' -f3 | xargs)
+    MEM_USED=$(echo $line | cut -d',' -f4 | xargs)
+    MEM_TOTAL=$(echo $line | cut -d',' -f5 | xargs)
+    TEMP=$(echo $line | cut -d',' -f6 | xargs)
+
+    echo -e "GPU ${INDEX}: ${NAME}"
+    echo -e "  Utilization: ${YELLOW}${UTIL}${NC} | Memory: ${YELLOW}${MEM_USED}${NC} / ${GREEN}${MEM_TOTAL}${NC} | Temp: ${YELLOW}${TEMP}${NC}"
+done
+
+echo ""

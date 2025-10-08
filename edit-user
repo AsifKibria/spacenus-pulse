@@ -1,0 +1,306 @@
+#!/bin/bash
+#
+# GPU Server User Edit Script
+# Modify resource allocation for existing users
+#
+# Usage: sudo edit-user <username> [options]
+#
+
+set -e
+
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+NC='\033[0m'
+
+USERNAME=""
+CPU_CORES=""
+MEMORY_GB=""
+GPU_COUNT=""
+STORAGE_TB=""
+
+export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+DATA_BASE="/data"
+
+# Help message
+show_help() {
+    cat << EOF
+GPU Server User Edit Script
+
+Usage: sudo edit-user <username> [options]
+
+Arguments:
+    username            Username to modify (required)
+
+Options:
+    -c, --cpu          CPU cores limit (1-32)
+    -m, --memory       Memory in GB (1-128)
+    -g, --gpu          GPU count limit (0-2)
+    -s, --storage      Storage in TB (1-7) - WARNING: Cannot shrink!
+    -h, --help         Show this help message
+
+Examples:
+    # Increase CPU and memory
+    sudo edit-user john --cpu 16 --memory 32
+
+    # Add GPU access
+    sudo edit-user jane --gpu 2
+
+    # Increase storage (cannot decrease!)
+    sudo edit-user bob --storage 3
+
+    # Update multiple resources
+    sudo edit-user alice --cpu 8 --memory 16 --gpu 1
+
+Notes:
+    - Only specify options you want to change
+    - Storage can only be increased, not decreased
+    - Changes take effect immediately for new pods
+    - Existing running pods keep their current allocations
+    - Users will need to recreate pods to use new limits
+
+EOF
+    exit 0
+}
+
+# Parse arguments
+if [ $# -eq 0 ]; then
+    show_help
+fi
+
+USERNAME=$1
+shift
+
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        -c|--cpu)
+            CPU_CORES="$2"
+            shift 2
+            ;;
+        -m|--memory)
+            MEMORY_GB="$2"
+            shift 2
+            ;;
+        -g|--gpu)
+            GPU_COUNT="$2"
+            shift 2
+            ;;
+        -s|--storage)
+            STORAGE_TB="$2"
+            shift 2
+            ;;
+        -h|--help)
+            show_help
+            ;;
+        *)
+            echo -e "${RED}Error: Unknown option $1${NC}"
+            show_help
+            ;;
+    esac
+done
+
+# Validation
+if [ -z "$USERNAME" ]; then
+    echo -e "${RED}Error: Username is required${NC}"
+    show_help
+fi
+
+if ! id "$USERNAME" &>/dev/null; then
+    echo -e "${RED}Error: User $USERNAME does not exist${NC}"
+    exit 1
+fi
+
+if ! kubectl get namespace "$USERNAME" &>/dev/null; then
+    echo -e "${RED}Error: Namespace $USERNAME does not exist${NC}"
+    exit 1
+fi
+
+# Check if running as root
+if [ "$EUID" -ne 0 ]; then
+    echo -e "${RED}Error: This script must be run as root${NC}"
+    exit 1
+fi
+
+# Validate inputs
+if [ -n "$CPU_CORES" ]; then
+    if ! [[ "$CPU_CORES" =~ ^[0-9]+$ ]] || [ "$CPU_CORES" -lt 1 ] || [ "$CPU_CORES" -gt 32 ]; then
+        echo -e "${RED}Error: CPU cores must be between 1-32${NC}"
+        exit 1
+    fi
+fi
+
+if [ -n "$MEMORY_GB" ]; then
+    if ! [[ "$MEMORY_GB" =~ ^[0-9]+$ ]] || [ "$MEMORY_GB" -lt 1 ] || [ "$MEMORY_GB" -gt 128 ]; then
+        echo -e "${RED}Error: Memory must be between 1-128 GB${NC}"
+        exit 1
+    fi
+fi
+
+if [ -n "$GPU_COUNT" ]; then
+    if ! [[ "$GPU_COUNT" =~ ^[0-9]+$ ]] || [ "$GPU_COUNT" -lt 0 ] || [ "$GPU_COUNT" -gt 2 ]; then
+        echo -e "${RED}Error: GPU count must be between 0-2${NC}"
+        exit 1
+    fi
+fi
+
+if [ -n "$STORAGE_TB" ]; then
+    if ! [[ "$STORAGE_TB" =~ ^[0-9]+$ ]] || [ "$STORAGE_TB" -lt 1 ] || [ "$STORAGE_TB" -gt 7 ]; then
+        echo -e "${RED}Error: Storage must be between 1-7 TB${NC}"
+        exit 1
+    fi
+fi
+
+# Check if any changes requested
+if [ -z "$CPU_CORES" ] && [ -z "$MEMORY_GB" ] && [ -z "$GPU_COUNT" ] && [ -z "$STORAGE_TB" ]; then
+    echo -e "${RED}Error: No changes specified${NC}"
+    echo "Use --cpu, --memory, --gpu, or --storage to specify changes"
+    exit 1
+fi
+
+echo -e "${BLUE}╔════════════════════════════════════════════════════════════╗${NC}"
+echo -e "${BLUE}║         Editing User Resources: ${USERNAME}${NC}"
+echo -e "${BLUE}╚════════════════════════════════════════════════════════════╝${NC}"
+echo ""
+
+# Get current values
+echo -e "${YELLOW}Current allocation:${NC}"
+QUOTA_OUTPUT=$(kubectl describe resourcequota ${USERNAME}-quota -n ${USERNAME} 2>/dev/null)
+CURRENT_CPU=$(echo "$QUOTA_OUTPUT" | grep "limits.cpu" | awk '{print $2}')
+CURRENT_MEM=$(echo "$QUOTA_OUTPUT" | grep "limits.memory" | awk '{print $2}')
+CURRENT_GPU=$(echo "$QUOTA_OUTPUT" | grep "limits.nvidia.com/gpu" | awk '{print $2}')
+
+# Get current storage
+CURRENT_STORAGE=$(kubectl get pv ${USERNAME}-pv -o jsonpath='{.spec.capacity.storage}' 2>/dev/null)
+
+echo "  CPU:     $CURRENT_CPU"
+echo "  Memory:  $CURRENT_MEM"
+echo "  GPU:     $CURRENT_GPU"
+echo "  Storage: $CURRENT_STORAGE"
+echo ""
+
+# Set new values (use current if not specified)
+NEW_CPU=${CPU_CORES:-$(echo $CURRENT_CPU | sed 's/[^0-9]//g')}
+NEW_MEMORY=${MEMORY_GB:-$(echo $CURRENT_MEM | sed 's/Gi//g')}
+NEW_GPU=${GPU_COUNT:-$(echo $CURRENT_GPU | sed 's/[^0-9]//g')}
+NEW_STORAGE=${STORAGE_TB:-$(echo $CURRENT_STORAGE | sed 's/Ti//g')}
+
+echo -e "${GREEN}New allocation:${NC}"
+echo "  CPU:     ${NEW_CPU} cores"
+echo "  Memory:  ${NEW_MEMORY}Gi"
+echo "  GPU:     ${NEW_GPU}"
+echo "  Storage: ${NEW_STORAGE}Ti"
+echo ""
+
+# Confirmation
+read -p "Apply these changes? (y/N): " confirmation
+if [ "$confirmation" != "y" ] && [ "$confirmation" != "Y" ]; then
+    echo "Cancelled."
+    exit 0
+fi
+
+echo ""
+
+# Update ResourceQuota
+echo -e "${BLUE}[1/3] Updating resource quota...${NC}"
+
+cat <<EOF | kubectl apply -f -
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: ${USERNAME}-quota
+  namespace: ${USERNAME}
+spec:
+  hard:
+    requests.cpu: "${NEW_CPU}"
+    requests.memory: ${NEW_MEMORY}Gi
+    requests.nvidia.com/gpu: "${NEW_GPU}"
+    limits.cpu: "${NEW_CPU}"
+    limits.memory: ${NEW_MEMORY}Gi
+    limits.nvidia.com/gpu: "${NEW_GPU}"
+    persistentvolumeclaims: "10"
+    pods: "50"
+    services: "20"
+EOF
+
+echo -e "${GREEN}✅ Resource quota updated${NC}"
+echo ""
+
+# Update LimitRange
+echo -e "${BLUE}[2/3] Updating limit range...${NC}"
+
+cat <<EOF | kubectl apply -f -
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: ${USERNAME}-limits
+  namespace: ${USERNAME}
+spec:
+  limits:
+  - max:
+      cpu: "${NEW_CPU}"
+      memory: ${NEW_MEMORY}Gi
+      nvidia.com/gpu: "${NEW_GPU}"
+    min:
+      cpu: "100m"
+      memory: "128Mi"
+    type: Container
+EOF
+
+echo -e "${GREEN}✅ Limit range updated${NC}"
+echo ""
+
+# Update PersistentVolume if storage changed
+if [ -n "$STORAGE_TB" ]; then
+    echo -e "${BLUE}[3/3] Updating storage allocation...${NC}"
+
+    # Check if new storage is smaller
+    CURRENT_STORAGE_NUM=$(echo $CURRENT_STORAGE | sed 's/Ti//g')
+    if [ "$NEW_STORAGE" -lt "$CURRENT_STORAGE_NUM" ]; then
+        echo -e "${YELLOW}⚠️  Warning: Cannot decrease storage from ${CURRENT_STORAGE} to ${NEW_STORAGE}Ti${NC}"
+        echo -e "${YELLOW}   Storage allocation will remain at ${CURRENT_STORAGE}${NC}"
+    else
+        # Update PV
+        kubectl patch pv ${USERNAME}-pv -p "{\"spec\":{\"capacity\":{\"storage\":\"${NEW_STORAGE}Ti\"}}}"
+
+        # Update PVC
+        kubectl patch pvc ${USERNAME}-storage -n ${USERNAME} -p "{\"spec\":{\"resources\":{\"requests\":{\"storage\":\"${NEW_STORAGE}Ti\"}}}}"
+
+        echo -e "${GREEN}✅ Storage updated to ${NEW_STORAGE}Ti${NC}"
+        echo -e "${YELLOW}   Note: User's pods need to be recreated to see new storage limit${NC}"
+    fi
+else
+    echo -e "${BLUE}[3/3] Storage unchanged${NC}"
+fi
+
+echo ""
+
+# Success message
+echo -e "${GREEN}╔════════════════════════════════════════════════════════════╗${NC}"
+echo -e "${GREEN}║              ✅ RESOURCES UPDATED                           ║${NC}"
+echo -e "${GREEN}╚════════════════════════════════════════════════════════════╝${NC}"
+echo ""
+echo -e "${YELLOW}⚠️  Important Notes:${NC}"
+echo ""
+echo "1. New limits apply immediately for NEW pods"
+echo "2. Existing running pods keep their current resources"
+echo "3. User should recreate pods to use new limits:"
+echo ""
+echo -e "   ${BLUE}kubectl delete pod <pod-name> -n $USERNAME${NC}"
+echo "   ${BLUE}kubectl apply -f <pod-config.yaml>${NC}"
+echo ""
+echo "4. View updated quota:"
+echo -e "   ${BLUE}kubectl describe resourcequota ${USERNAME}-quota -n ${USERNAME}${NC}"
+echo ""
+echo "5. User credentials and SSH access unchanged"
+echo ""
+
+# Update credentials file
+if [ -f "/root/users/${USERNAME}-credentials.txt" ]; then
+    sed -i "s/CPU: .*/CPU: ${NEW_CPU} cores/" /root/users/${USERNAME}-credentials.txt
+    sed -i "s/Memory: .*/Memory: ${NEW_MEMORY}GB/" /root/users/${USERNAME}-credentials.txt
+    sed -i "s/GPU: .*/GPU: ${NEW_GPU}x RTX 4090/" /root/users/${USERNAME}-credentials.txt
+    sed -i "s/Storage: .*/Storage: ${NEW_STORAGE}TB at $DATA_BASE\/${USERNAME}/" /root/users/${USERNAME}-credentials.txt
+    echo -e "${GREEN}✅ Credentials file updated${NC}"
+    echo ""
+fi
