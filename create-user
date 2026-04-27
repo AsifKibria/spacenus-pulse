@@ -21,7 +21,7 @@ CPU_CORES="8"
 MEMORY_GB="16"
 GPU_COUNT="1"
 STORAGE_TB="1"
-INITIAL_PASSWORD="changeme123"
+INITIAL_PASSWORD=""
 
 # Kubernetes config
 export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
@@ -42,7 +42,7 @@ Options:
     -m, --memory       Memory in GB (default: 16)
     -g, --gpu          GPU count limit (default: 1)
     -s, --storage      Storage in TB (default: 1)
-    -p, --password     Initial password (default: changeme123)
+    -p, --password     Initial password (default: auto-generated)
     -h, --help         Show this help message
 
 Examples:
@@ -111,6 +111,13 @@ if [ -z "$USERNAME" ]; then
     show_help
 fi
 
+if ! [[ "$USERNAME" =~ ^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$ ]]; then
+    echo -e "${RED}Error: Invalid username '$USERNAME'${NC}"
+    echo -e "${YELLOW}Username must be lowercase, 1-32 chars, alphanumeric or '-',${NC}"
+    echo -e "${YELLOW}starting and ending with a letter or digit (Kubernetes namespace rules).${NC}"
+    exit 1
+fi
+
 if id "$USERNAME" &>/dev/null; then
     echo -e "${RED}Error: User $USERNAME already exists${NC}"
     exit 1
@@ -149,6 +156,11 @@ if ! mountpoint -q "$DATA_BASE"; then
     exit 1
 fi
 
+# Generate a random initial password if none was provided
+if [ -z "$INITIAL_PASSWORD" ]; then
+    INITIAL_PASSWORD=$(openssl rand -base64 16 | tr -d '/+=' | cut -c1-20)
+fi
+
 # Start creation
 echo -e "${BLUE}╔════════════════════════════════════════════════════════════╗${NC}"
 echo -e "${BLUE}║         GPU Server User Creation                           ║${NC}"
@@ -176,7 +188,7 @@ echo ""
 echo -e "${BLUE}[2/7] Allocating storage (${STORAGE_TB}TB)...${NC}"
 mkdir -p "$DATA_BASE/$USERNAME"/{workspace,models,datasets,outputs,shared}
 chown -R "$USERNAME:$USERNAME" "$DATA_BASE/$USERNAME"
-chmod 755 "$DATA_BASE/$USERNAME"
+chmod 700 "$DATA_BASE/$USERNAME"
 echo -e "${GREEN}✅ Storage allocated at: $DATA_BASE/$USERNAME${NC}"
 echo ""
 
@@ -192,7 +204,20 @@ echo ""
 
 # Step 4: Create Kubernetes Namespace
 echo -e "${BLUE}[4/7] Creating Kubernetes namespace...${NC}"
-kubectl create namespace "$USERNAME" 2>/dev/null || echo "  Namespace exists"
+if kubectl get namespace "$USERNAME" &>/dev/null; then
+    echo "  Namespace already exists, reusing"
+else
+    kubectl create namespace "$USERNAME"
+fi
+
+# Enforce Pod Security baseline: blocks privileged pods, hostPath, host namespaces.
+# Prevents a compromised/malicious container image from escaping to the host
+# and reading other users' /data or /root/users/*-credentials.txt.
+kubectl label namespace "$USERNAME" \
+    pod-security.kubernetes.io/enforce=baseline \
+    pod-security.kubernetes.io/warn=baseline \
+    --overwrite >/dev/null
+
 echo -e "${GREEN}✅ Namespace created${NC}"
 echo ""
 
